@@ -171,6 +171,56 @@ const ProxyControlSwitches = ({
   const isSystemProxyMode =
     label === t('settings.sections.system.toggles.systemProxy') || !label
   const isTunMode = label === t('settings.sections.system.toggles.tunMode')
+  const isDsmMode = typeof IS_DSM_WEB !== 'undefined' && IS_DSM_WEB
+
+  if (isDsmMode) {
+    if (isTunMode) return null
+    const mixedPort = verge?.verge_mixed_port ?? 7897
+    const coreRunning = runState.mode !== 'NotRunning'
+    const theme = useTheme()
+    return (
+      <Box sx={{ width: '100%', pr: noRightPadding ? 1 : 2 }}>
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            p: 1,
+            pr: 2,
+            borderRadius: 1.5,
+            bgcolor: coreRunning
+              ? alpha(theme.palette.success.main, 0.07)
+              : 'transparent',
+          }}
+        >
+          <Box sx={{ display: 'flex', alignItems: 'center' }}>
+            {coreRunning ? (
+              <PlayCircleOutlineRounded sx={{ color: 'success.main', mr: 1 }} />
+            ) : (
+              <PauseCircleOutlineRounded
+                sx={{ color: 'text.disabled', mr: 1 }}
+              />
+            )}
+            <Typography
+              variant="subtitle1"
+              sx={{ fontWeight: 500, fontSize: '15px' }}
+            >
+              {`DSM 混合代理端口 :${mixedPort} (HTTP / SOCKS5)`}
+            </Typography>
+          </Box>
+          <Typography
+            variant="caption"
+            sx={{
+              color: coreRunning ? 'success.main' : 'text.secondary',
+              fontWeight: 600,
+            }}
+          >
+            {coreRunning ? '运行中 (LAN + 本机)' : '未启动'}
+          </Typography>
+        </Box>
+      </Box>
+    )
+  }
 
   return (
     <Box sx={{ width: '100%', pr: noRightPadding ? 1 : 2 }}>

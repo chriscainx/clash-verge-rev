@@ -12,6 +12,7 @@
     "tauri": "tauri",
     "web:dev": "vite",
     "web:build": "tsrs -p . --noEmit && vite build",
+    "web:build:dsm": "cross-env VITE_TARGET=dsm tsrs -p . --noEmit && cross-env VITE_TARGET=dsm vite build",
     "web:serve": "vite preview",
     "prebuild": "node scripts/build/prebuild.mjs",
     "updater": "node scripts/release/updater.mjs",

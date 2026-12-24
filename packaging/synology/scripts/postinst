@@ -1,0 +1,16 @@
+#!/bin/sh
+VAR_DIR="${SYNOPKG_PKGVAR:-/var/packages/clash-verge/var}"
+PKGDEST="${SYNOPKG_PKGDEST:-/var/packages/clash-verge/target}"
+
+mkdir -p "${VAR_DIR}" "${VAR_DIR}/profiles" "${VAR_DIR}/backups" "${VAR_DIR}/icons" 2>/dev/null || true
+chmod 0711 "${VAR_DIR}" 2>/dev/null || true
+
+if [ -d "${PKGDEST}/share/geodata" ]; then
+    for f in Country.mmdb ASN.mmdb geosite.dat geoip.dat; do
+        if [ -f "${PKGDEST}/share/geodata/${f}" ] && [ ! -s "${VAR_DIR}/${f}" ]; then
+            cp -f "${PKGDEST}/share/geodata/${f}" "${VAR_DIR}/${f}" 2>/dev/null || true
+        fi
+    done
+fi
+
+exit 0

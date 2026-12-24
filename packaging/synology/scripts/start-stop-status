@@ -1,0 +1,132 @@
+#!/bin/sh
+
+PACKAGE="clash-verge"
+PKGDEST="${SYNOPKG_PKGDEST:-/var/packages/${PACKAGE}/target}"
+VAR_DIR="${SYNOPKG_PKGVAR:-/var/packages/${PACKAGE}/var}"
+BIN_DIR="${PKGDEST}/bin"
+DAEMON_BIN="${BIN_DIR}/verge-dsm-daemon"
+GEODATA_SRC="${PKGDEST}/share/geodata"
+SOCK_FILE="${VAR_DIR}/verge.sock"
+PID_FILE="${VAR_DIR}/verge-dsm.pid"
+LOG_FILE="${VAR_DIR}/verge-dsm.log"
+
+is_running() {
+    if [ -f "${PID_FILE}" ]; then
+        PID="$(cat "${PID_FILE}" 2>/dev/null)"
+        if [ -n "${PID}" ] && kill -0 "${PID}" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+seed_geodata() {
+    if [ -d "${GEODATA_SRC}" ]; then
+        for f in Country.mmdb ASN.mmdb geosite.dat geoip.dat; do
+            if [ -f "${GEODATA_SRC}/${f}" ] && [ ! -s "${VAR_DIR}/${f}" ]; then
+                cp -f "${GEODATA_SRC}/${f}" "${VAR_DIR}/${f}" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+rotate_log_if_needed() {
+    if [ -f "${LOG_FILE}" ]; then
+        SZ="$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)"
+        if [ "${SZ}" -gt 2097152 ]; then
+            tail -c 524288 "${LOG_FILE}" > "${LOG_FILE}.tmp" 2>/dev/null \
+                && mv -f "${LOG_FILE}.tmp" "${LOG_FILE}" 2>/dev/null || true
+        fi
+    fi
+}
+
+start_daemon() {
+    mkdir -p "${VAR_DIR}" "${VAR_DIR}/profiles" "${VAR_DIR}/backups" "${VAR_DIR}/icons"
+    chmod 0711 "${VAR_DIR}" 2>/dev/null || true
+    seed_geodata
+    rotate_log_if_needed
+
+    if is_running; then
+        return 0
+    fi
+
+    rm -f "${SOCK_FILE}"
+    export HOME="${VAR_DIR}"
+    export VERGE_DATA_DIR="${VAR_DIR}"
+    export VERGE_BIN_DIR="${BIN_DIR}"
+    export VERGE_SOCKET_PATH="${SOCK_FILE}"
+
+    nohup "${DAEMON_BIN}" >> "${LOG_FILE}" 2>&1 &
+    PID=$!
+    echo "${PID}" > "${PID_FILE}"
+
+    COUNT=0
+    while [ "${COUNT}" -lt 20 ]; do
+        if ! kill -0 "${PID}" 2>/dev/null; then
+            rm -f "${PID_FILE}"
+            return 1
+        fi
+        if [ -S "${SOCK_FILE}" ]; then
+            return 0
+        fi
+        sleep 1
+        COUNT=$((COUNT + 1))
+    done
+
+    if is_running; then
+        return 0
+    fi
+    rm -f "${PID_FILE}"
+    return 1
+}
+
+stop_daemon() {
+    if is_running; then
+        PID="$(cat "${PID_FILE}")"
+        kill "${PID}" 2>/dev/null || true
+        COUNT=0
+        while [ "${COUNT}" -lt 15 ]; do
+            if ! kill -0 "${PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+            COUNT=$((COUNT + 1))
+        done
+        if kill -0 "${PID}" 2>/dev/null; then
+            kill -9 "${PID}" 2>/dev/null || true
+        fi
+    fi
+
+    # Clean up any leftover sidecar mihomo bound to this package's data directory
+    pkill -f "${BIN_DIR}/verge-mihomo" 2>/dev/null || true
+    rm -f "${PID_FILE}" "${SOCK_FILE}" "${VAR_DIR}/.cgi-ipc.secret"
+    return 0
+}
+
+case "$1" in
+    prestart|prestop)
+        exit 0
+        ;;
+    start)
+        start_daemon
+        exit $?
+        ;;
+    stop)
+        stop_daemon
+        exit $?
+        ;;
+    status)
+        if is_running; then
+            exit 0
+        else
+            exit 3
+        fi
+        ;;
+    log)
+        echo "${LOG_FILE}"
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac

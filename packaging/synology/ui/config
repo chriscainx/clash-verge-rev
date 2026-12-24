@@ -1,0 +1,20 @@
+{
+  "dsm-wrapper.js": {
+    "SYNO.SDS.ClashVerge.Instance": {
+      "type": "app",
+      "title": "Clash Verge",
+      "desc": "Clash Verge Rev · Mihomo 代理与订阅路由控制台 (:7897)",
+      "version": "2.6.1",
+      "icon": "images/clash_verge_{0}.png",
+      "allowMultiInstance": false,
+      "allUsers": false,
+      "appWindow": "SYNO.SDS.ClashVerge.MainWindow",
+      "depend": ["SYNO.SDS.ClashVerge.MainWindow"]
+    },
+    "SYNO.SDS.ClashVerge.MainWindow": {
+      "type": "lib",
+      "title": "Clash Verge",
+      "icon": "images/clash_verge_{0}.png"
+    }
+  }
+}

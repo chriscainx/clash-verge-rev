@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "src-tauri",
+  "src-dsm",
   "crates/clash-verge-dns-policy",
   "crates/clash-verge-draft",
   "crates/clash-verge-task",

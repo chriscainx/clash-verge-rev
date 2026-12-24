@@ -1274,6 +1274,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "clash-verge-dsm"
+version = "2.6.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "clash-verge-backup-archive",
+ "clash-verge-config-render",
+ "clash-verge-dns-policy",
+ "clash-verge-logging",
+ "clash-verge-media-unlock",
+ "clash-verge-profile",
+ "clash-verge-profile-script",
+ "clash-verge-proxy-view",
+ "clash-verge-subscription",
+ "flate2",
+ "gethostname",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "log",
+ "nanoid",
+ "network-interface",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "reqwest 0.13.5",
+ "reqwest_dav",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.3",
+ "socket2",
+ "tokio",
+ "tristr",
+ "url",
+ "zip",
+]
+
+[[package]]
 name = "clash-verge-i18n"
 version = "0.1.0"
 dependencies = [

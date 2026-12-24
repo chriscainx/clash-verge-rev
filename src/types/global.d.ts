@@ -12,6 +12,7 @@ type Platform =
   | 'netbsd'
 
 declare const OS_PLATFORM: Platform
+declare const IS_DSM_WEB: boolean
 
 type ValidationOutcome = import('@/services/bindings').ValidationOutcome
 

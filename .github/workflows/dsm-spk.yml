@@ -1,0 +1,241 @@
+name: Build Synology DSM 7.2+ SPK
+
+on:
+  push:
+    branches:
+      - dsm
+    tags:
+      - 'dsm-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dsm-spk-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/dsm-v') }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+
+jobs:
+  web-and-geodata:
+    name: Build DSM Web UI & Fetch Geodata
+    runs-on: ubuntu-latest
+    outputs:
+      verge_version: ${{ steps.meta.outputs.verge_version }}
+      meta_version: ${{ steps.meta.outputs.meta_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.1'
+          cache: 'pnpm'
+
+      - name: Build DSM frontend bundle
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run web:build:dsm
+          test -f dist/index.html
+
+      - name: Resolve versions & download GeoIP/GeoSite rules
+        id: meta
+        run: |
+          set -euo pipefail
+          GH_BASE="https""://github.com"
+          VERGE_VER="$(node -p "require('./package.json').version")"
+          META_VER="$(curl -fsSL "${GH_BASE}/MetaCubeX/mihomo/releases/latest/download/version.txt" | tr -d ' \r\n')"
+          echo "Resolved Clash Verge=${VERGE_VER}, Mihomo=${META_VER}"
+          echo "verge_version=${VERGE_VER}" >> "$GITHUB_OUTPUT"
+          echo "meta_version=${META_VER}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p geodata
+          RULES_BASE="${GH_BASE}/MetaCubeX/meta-rules-dat/releases/download/latest"
+          curl -fsSL "${RULES_BASE}/country.mmdb" -o geodata/Country.mmdb
+          curl -fsSL "${RULES_BASE}/GeoLite2-ASN.mmdb" -o geodata/ASN.mmdb
+          curl -fsSL "${RULES_BASE}/geosite.dat" -o geodata/geosite.dat
+          curl -fsSL "${RULES_BASE}/geoip.dat" -o geodata/geoip.dat
+          ls -lh geodata/
+
+      - name: Upload DSM frontend & geodata staging artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dsm-web-and-geodata
+          path: |
+            dist
+            geodata
+
+  build-spk:
+    name: Build SPK (${{ matrix.dsm_arch }})
+    needs: web-and-geodata
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dsm_arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+            mihomo_primary: mihomo-linux-amd64-v1
+            mihomo_fallback: mihomo-linux-amd64-compatible
+          - dsm_arch: aarch64
+            rust_target: aarch64-unknown-linux-musl
+            mihomo_primary: mihomo-linux-arm64
+            mihomo_fallback: mihomo-linux-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download DSM frontend & geodata staging artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: dsm-web-and-geodata
+          path: .
+
+      - name: Install Rust 1.100.1 & musl target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-dsm-rust'
+          shared-key: 'dsm-${{ matrix.rust_target }}'
+          workspaces: |
+            . -> target
+
+      - name: Install Zig & cargo-zigbuild
+        run: |
+          python3 -m pip install --upgrade --break-system-packages ziglang cargo-zigbuild
+          zig version
+          cargo zigbuild --version
+
+      - name: Run clash-verge-dsm unit tests (host x86_64)
+        if: matrix.dsm_arch == 'x86_64'
+        run: cargo test -p clash-verge-dsm
+
+      - name: Compile static musl binaries (verge-dsm-daemon & api-cgi)
+        env:
+          RUSTFLAGS: '-C strip=symbols'
+        run: |
+          cargo zigbuild --release --target ${{ matrix.rust_target }} -p clash-verge-dsm --bins
+          DAEMON="target/${{ matrix.rust_target }}/release/verge-dsm-daemon"
+          CGI="target/${{ matrix.rust_target }}/release/api-cgi"
+          ls -lh "$DAEMON" "$CGI"
+          file "$DAEMON" "$CGI"
+          if readelf -d "$DAEMON" | grep -q '(NEEDED)'; then
+            echo "::error::verge-dsm-daemon is dynamically linked; expected static musl binary"
+            exit 1
+          fi
+
+      - name: Download Mihomo core (${{ matrix.dsm_arch }})
+        run: |
+          set -euo pipefail
+          GH_BASE="https""://github.com"
+          META_VER="${{ needs.web-and-geodata.outputs.meta_version }}"
+          URL1="${GH_BASE}/MetaCubeX/mihomo/releases/download/${META_VER}/${{ matrix.mihomo_primary }}-${META_VER}.gz"
+          URL2="${GH_BASE}/MetaCubeX/mihomo/releases/download/${META_VER}/${{ matrix.mihomo_fallback }}-${META_VER}.gz"
+          mkdir -p build-mihomo
+          if ! curl -fsSL "$URL1" -o build-mihomo/mihomo.gz; then
+            echo "Primary asset ${URL1} unavailable, falling back to ${URL2}"
+            curl -fsSL "$URL2" -o build-mihomo/mihomo.gz
+          fi
+          gunzip -c build-mihomo/mihomo.gz > build-mihomo/verge-mihomo
+          chmod 755 build-mihomo/verge-mihomo
+          file build-mihomo/verge-mihomo
+
+      - name: Assemble & validate Synology DSM 7.2+ SPK
+        run: |
+          set -euo pipefail
+          VERGE_VER="${{ needs.web-and-geodata.outputs.verge_version }}"
+          OUT_SPK="clash-verge-dsm7-${{ matrix.dsm_arch }}-${VERGE_VER}.spk"
+          chmod +x packaging/synology/build_spk.sh
+          ./packaging/synology/build_spk.sh \
+            "${VERGE_VER}" \
+            "${{ matrix.dsm_arch }}" \
+            "target/${{ matrix.rust_target }}/release/verge-dsm-daemon" \
+            "target/${{ matrix.rust_target }}/release/api-cgi" \
+            "build-mihomo/verge-mihomo" \
+            "dist" \
+            "${OUT_SPK}" \
+            "geodata"
+
+          echo "=== Verifying SPK tar contract ==="
+          ENTRIES="$(tar -tf "${OUT_SPK}")"
+          echo "${ENTRIES}"
+          FIRST_ENTRY="$(echo "${ENTRIES}" | head -n 1)"
+          if [ "${FIRST_ENTRY}" != "INFO" ]; then
+            echo "::error::First entry in SPK must be INFO, got '${FIRST_ENTRY}'"
+            exit 1
+          fi
+          if echo "${ENTRIES}" | grep -q '^\./'; then
+            echo "::error::Outer SPK contains './' prefix entries"
+            exit 1
+          fi
+
+          VERIFY_DIR="$(mktemp -d)"
+          tar -xf "${OUT_SPK}" -C "${VERIFY_DIR}"
+          cat "${VERIFY_DIR}/INFO"
+          INFO_MD5="$(grep '^checksum=' "${VERIFY_DIR}/INFO" | cut -d'"' -f2)"
+          ACTUAL_MD5="$(md5sum "${VERIFY_DIR}/package.tgz" | awk '{print $1}')"
+          if [ "${INFO_MD5}" != "${ACTUAL_MD5}" ]; then
+            echo "::error::INFO checksum (${INFO_MD5}) != package.tgz md5 (${ACTUAL_MD5})"
+            exit 1
+          fi
+          INNER_ENTRIES="$(tar -tzf "${VERIFY_DIR}/package.tgz")"
+          if echo "${INNER_ENTRIES}" | grep -q '^\./'; then
+            echo "::error::Inner package.tgz contains './' prefix entries"
+            exit 1
+          fi
+          for req in bin/verge-dsm-daemon bin/verge-mihomo ui/api.cgi ui/index.html ui/config ui/dsm-wrapper.js share/clash-verge.sc; do
+            if ! echo "${INNER_ENTRIES}" | grep -qx "${req}"; then
+              echo "::error::Missing required entry '${req}' in package.tgz"
+              exit 1
+            fi
+          done
+          rm -rf "${VERIFY_DIR}"
+          ls -lh "${OUT_SPK}"
+
+      - name: Upload SPK artifact (${{ matrix.dsm_arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: clash-verge-dsm7-${{ matrix.dsm_arch }}-spk
+          path: clash-verge-dsm7-${{ matrix.dsm_arch }}-*.spk
+
+  release:
+    name: Publish DSM SPK GitHub Release
+    needs: [web-and-geodata, build-spk]
+    if: startsWith(github.ref, 'refs/tags/dsm-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all SPK artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: clash-verge-dsm7-*-spk
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.spk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Clash Verge Rev DSM 7.2+ (${{ github.ref_name }})
+          generate_release_notes: true
+          files: |
+            release-assets/*.spk
+            release-assets/SHA256SUMS.txt
