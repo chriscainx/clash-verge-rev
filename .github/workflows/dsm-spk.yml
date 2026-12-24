@@ -122,7 +122,7 @@ jobs:
           chmod +x "$HOME/.local/bin/zig"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/zig" version
-          "$HOME/.local/bin/cargo-zigbuild" zigbuild --version
+          "$HOME/.local/bin/cargo-zigbuild" --version
 
       - name: Run clash-verge-dsm unit tests (host x86_64)
         if: matrix.dsm_arch == 'x86_64'
