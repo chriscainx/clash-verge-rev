@@ -51,6 +51,8 @@ start_daemon() {
     fi
 
     rm -f "${SOCK_FILE}"
+    cd "${VAR_DIR}" || return 1
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
     export HOME="${VAR_DIR}"
     export VERGE_DATA_DIR="${VAR_DIR}"
     export VERGE_BIN_DIR="${BIN_DIR}"
@@ -97,8 +99,7 @@ stop_daemon() {
         fi
     fi
 
-    # Clean up any leftover sidecar mihomo bound to this package's data directory
-    pkill -f "${BIN_DIR}/verge-mihomo" 2>/dev/null || true
+    pkill -f "verge-mihomo" 2>/dev/null || true
     rm -f "${PID_FILE}" "${SOCK_FILE}" "${VAR_DIR}/.cgi-ipc.secret"
     return 0
 }

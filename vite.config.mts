@@ -2,12 +2,31 @@ import path from 'node:path'
 
 import legacy from '@vitejs/plugin-legacy'
 import react from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import svgr from 'vite-plugin-svgr'
 
 const isDsm = process.env.VITE_TARGET === 'dsm'
 const dsmShim = (file: string) =>
   path.resolve(`./src/polyfills/dsm-shim/${file}`)
+
+function dsmSameOriginHtmlPlugin(): Plugin {
+  return {
+    name: 'dsm-same-origin-html',
+    transformIndexHtml: {
+      order: 'post',
+      handler(html) {
+        // Strip anonymous `crossorigin` attributes so DSM nginx / reverse proxies
+        // always receive session cookies and client TLS certs on static JS/CSS fetches,
+        // and attach the external `'self'` boot guard (CSP-compliant, zero inline script).
+        const cleaned = html.replace(/\scrossorigin(?:="[^"]*")?(?=[\s/>])/g, '')
+        return cleaned.replace(
+          '</head>',
+          '    <script defer src="./dsm-boot-guard.js"></script>\n  </head>',
+        )
+      },
+    },
+  }
+}
 
 export default defineConfig({
   root: 'src',
@@ -16,23 +35,31 @@ export default defineConfig({
   plugins: [
     svgr(),
     react(),
-    legacy({
-      modernTargets: ['edge>=109', 'safari>=14'],
-      renderLegacyChunks: false,
-      // Auto-detected from the emitted bundle, dependencies included,
-      // so post-Safari-14 APIs never depend on extending a manual list.
-      modernPolyfills: true,
-      additionalModernPolyfills: [
-        path.resolve('./src/polyfills/matchMedia.js'),
-        path.resolve('./src/polyfills/WeakRef.js'),
-        path.resolve('./src/polyfills/RegExp.js'),
-      ],
-    }),
+    ...(isDsm
+      ? [dsmSameOriginHtmlPlugin()]
+      : [
+          legacy({
+            modernTargets: ['edge>=109', 'safari>=14'],
+            renderLegacyChunks: false,
+            modernPolyfills: true,
+            additionalModernPolyfills: [
+              path.resolve('./src/polyfills/matchMedia.js'),
+              path.resolve('./src/polyfills/WeakRef.js'),
+              path.resolve('./src/polyfills/RegExp.js'),
+            ],
+          }),
+        ]),
   ],
   build: {
     outDir: '../dist',
     emptyOutDir: true,
     chunkSizeWarningLimit: 4000,
+    ...(isDsm
+      ? {
+          target: 'es2020',
+          modulePreload: false,
+        }
+      : {}),
   },
   resolve: {
     alias: {

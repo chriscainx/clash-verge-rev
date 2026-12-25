@@ -3,11 +3,7 @@ pub mod commands;
 pub mod mihomo;
 pub mod state;
 
-use crate::{
-    auth::dsm_auth_middleware,
-    commands::dispatch_command,
-    state::AppState,
-};
+use crate::{auth::dsm_auth_middleware, commands::dispatch_command, state::AppState};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -45,6 +41,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Preserves valid `%XX` escapes while percent-encoding any raw UTF-8, whitespace,
+/// or unsafe URI bytes (`|`, `"`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `}`) so `http::Uri`
+/// never fails on proxy/group/provider names containing Chinese, emoji, spaces, or pipes.
+pub fn ensure_encoded_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let is_safe_pchar = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\''
+                    | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@'
+            );
+        if is_safe_pchar {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    if out.starts_with('/') {
+        out
+    } else {
+        format!("/{out}")
+    }
+}
+
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<JsonValue> {
     Json(json!({
         "ok": true,
@@ -78,10 +110,7 @@ struct EventsQuery {
     since: Option<u64>,
 }
 
-async fn handle_events(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<EventsQuery>,
-) -> Json<JsonValue> {
+async fn handle_events(State(state): State<Arc<AppState>>, Query(q): Query<EventsQuery>) -> Json<JsonValue> {
     let (seq, events) = state.events.since(q.since.unwrap_or(0));
     Json(json!({
         "seq": seq,
@@ -107,15 +136,8 @@ async fn handle_runtime_snapshot(
     let (connections, connections_count) = if state.mihomo.telemetry.is_running() {
         match state.mihomo.client.get_json("/connections").await {
             Ok(val) => {
-                let count = val
-                    .get("connections")
-                    .and_then(JsonValue::as_array)
-                    .map_or(0, Vec::len);
-                if need_conns {
-                    (Some(val), count)
-                } else {
-                    (None, count)
-                }
+                let count = val.get("connections").and_then(JsonValue::as_array).map_or(0, Vec::len);
+                if need_conns { (Some(val), count) } else { (None, count) }
             }
             Err(_) => (None, 0),
         }
@@ -124,10 +146,7 @@ async fn handle_runtime_snapshot(
     };
 
     let (log_seq, logs) = if q.logs.unwrap_or(0) == 1 {
-        state
-            .mihomo
-            .telemetry
-            .logs_since(q.log_since.unwrap_or(0))
+        state.mihomo.telemetry.logs_since(q.log_since.unwrap_or(0))
     } else {
         (state.mihomo.telemetry.current_log_seq(), Vec::new())
     };
@@ -146,21 +165,23 @@ async fn handle_mihomo_proxy(
     State(state): State<Arc<AppState>>,
     method: Method,
     uri: Uri,
-    AxumPath(path): AxumPath<String>,
     body: Bytes,
 ) -> Response {
+    // CRITICAL: Extract raw percent-encoded subpath from `uri.path()` rather than `AxumPath<String>`,
+    // because `AxumPath` decodes `%XX` into raw UTF-8 / spaces / `|` which `http::Uri` rejects!
+    let raw_subpath = uri
+        .path()
+        .strip_prefix("/mihomo")
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/");
+    let safe_path = ensure_encoded_uri_path(raw_subpath);
     let target = match uri.query() {
-        Some(qs) if !qs.is_empty() => format!("/{path}?{qs}"),
-        _ => format!("/{path}"),
+        Some(qs) if !qs.is_empty() => format!("{safe_path}?{qs}"),
+        _ => safe_path,
     };
     let req_body = if body.is_empty() { None } else { Some(body) };
 
-    match state
-        .mihomo
-        .client
-        .request_bytes(method, &target, req_body)
-        .await
-    {
+    match state.mihomo.client.request_bytes(method, &target, req_body).await {
         Ok((status, resp_bytes)) => (
             status,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
@@ -190,10 +211,7 @@ struct ProxyFetchPayload {
     timeout_ms: Option<u64>,
 }
 
-async fn handle_proxy_fetch(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ProxyFetchPayload>,
-) -> Response {
+async fn handle_proxy_fetch(State(state): State<Arc<AppState>>, Json(req): Json<ProxyFetchPayload>) -> Response {
     let parsed = match url::Url::parse(&req.url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => u,
         _ => {
@@ -215,10 +233,7 @@ async fn handle_proxy_fetch(
             .into_response();
     }
 
-    let timeout_secs = req
-        .timeout_ms
-        .map(|ms| (ms / 1000).clamp(2, 30))
-        .unwrap_or(10);
+    let timeout_secs = req.timeout_ms.map(|ms| (ms / 1000).clamp(2, 30)).unwrap_or(10);
     let mut opt = PrfOption::default();
     opt.self_proxy = Some(true);
     opt.timeout_seconds = Some(timeout_secs);
@@ -259,11 +274,7 @@ async fn handle_proxy_fetch(
             }))
             .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": err.to_string() }))).into_response(),
     }
 }
 
@@ -305,10 +316,7 @@ async fn handle_backup_upload(
     Json(json!({ "path": dest.to_string_lossy() })).into_response()
 }
 
-async fn handle_backup_export(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<UploadQuery>,
-) -> Response {
+async fn handle_backup_export(State(state): State<Arc<AppState>>, Query(q): Query<UploadQuery>) -> Response {
     let fname = clean_name(q.filename.as_deref(), "");
     if fname.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
@@ -319,10 +327,7 @@ async fn handle_backup_export(
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/zip".to_owned()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{fname}\""),
-                ),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\"")),
             ],
             Body::from(bytes),
         )
@@ -331,11 +336,7 @@ async fn handle_backup_export(
     }
 }
 
-async fn handle_icon_upload(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<UploadQuery>,
-    body: Bytes,
-) -> Response {
+async fn handle_icon_upload(State(state): State<Arc<AppState>>, Query(q): Query<UploadQuery>, body: Bytes) -> Response {
     let fname = clean_name(q.filename.as_deref(), "custom-icon.png");
     let dest = state.staging_dir().join(&fname);
     if let Err(err) = tokio::fs::write(&dest, &body).await {
@@ -361,7 +362,6 @@ fn resolve_jailed_path(data_dir: &Path, raw: &str) -> Option<PathBuf> {
         data_dir.join(candidate)
     };
 
-    // Reject any `..` traversal components before touching disk
     for comp in joined.components() {
         if matches!(comp, Component::ParentDir) {
             return None;
@@ -374,10 +374,7 @@ fn resolve_jailed_path(data_dir: &Path, raw: &str) -> Option<PathBuf> {
     Some(joined)
 }
 
-async fn handle_serve_file(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<FileQuery>,
-) -> Response {
+async fn handle_serve_file(State(state): State<Arc<AppState>>, Query(q): Query<FileQuery>) -> Response {
     let Some(raw) = q.path.as_deref() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -403,10 +400,7 @@ async fn handle_serve_file(
     (StatusCode::OK, [(header::CONTENT_TYPE, mime)], Body::from(bytes)).into_response()
 }
 
-async fn handle_read_text_file(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<FileQuery>,
-) -> Response {
+async fn handle_read_text_file(State(state): State<Arc<AppState>>, Query(q): Query<FileQuery>) -> Response {
     let Some(raw) = q.path.as_deref() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -424,10 +418,7 @@ async fn handle_read_text_file(
     }
 }
 
-async fn handle_file_exists(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<FileQuery>,
-) -> Json<JsonValue> {
+async fn handle_file_exists(State(state): State<Arc<AppState>>, Query(q): Query<FileQuery>) -> Json<JsonValue> {
     let exists = q
         .path
         .as_deref()
@@ -440,6 +431,18 @@ async fn handle_file_exists(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ensure_encoded_uri_path_preserves_percent_escapes_and_encodes_utf8_spaces_pipes() {
+        let already = "/proxies/%F0%9F%87%AD%F0%9F%87%B0%20%E9%A6%99%E6%B8%AFS01%2F02/delay";
+        assert_eq!(ensure_encoded_uri_path(already), already);
+
+        let raw = "/proxies/🇯🇵 日本S01 | IEPL/delay";
+        let enc = ensure_encoded_uri_path(raw);
+        assert!(!enc.contains(' '));
+        assert!(!enc.contains('|'));
+        assert!(enc.parse::<Uri>().is_ok(), "must parse as valid http::Uri: {enc}");
+    }
+
     #[tokio::test]
     async fn bootstrap_creates_default_dsm_7897_and_executes_merge_and_script() -> anyhow::Result<()> {
         let tmp = std::env::temp_dir().join(format!("cvr-dsm-test-{}", nanoid::nanoid!(8)));
@@ -450,20 +453,18 @@ mod tests {
         let state = AppState::bootstrap(data_dir.clone(), bin_dir).await?;
         assert_eq!(state.current_mixed_port().await, 7897);
 
-        // Create a local profile with proxies & rules
         let create_resp = dispatch_command(
             &state,
             "create_profile",
             json!({
                 "item": { "type": "local", "name": "Test Sub", "desc": "unit test" },
-                "fileData": "proxies:\n  - { name: Tokyo-01, type: ss, server: 1.2.3.4, port: 8388, cipher: aes-128-gcm, password: secret }\nproxy-groups:\n  - { name: PROXY, type: select, proxies: [Tokyo-01, DIRECT] }\nrules:\n  - MATCH,PROXY\n"
+                "fileData": "dns:\n  enable: true\n  listen: 0.0.0.0:53\nrouting-mark: 6666\nbase: &b { cipher: aes-128-gcm, password: secret }\nproxies:\n  - { name: 🇭🇰 香港S01, type: ss, server: 1.2.3.4, port: 8388, <<: *b }\nproxy-groups:\n  - { name: PROXY, type: select, proxies: [🇭🇰 香港S01, DIRECT] }\nrules:\n  - MATCH,PROXY\n"
             }),
         )
         .await;
         assert!(create_resp.ok, "create_profile failed: {:?}", create_resp.error);
 
-        // Update global Script.js to inject a custom rule via boa_engine!
-        let save_script = dispatch_command(
+        let _ = dispatch_command(
             &state,
             "save_profile_file",
             json!({
@@ -472,19 +473,15 @@ mod tests {
             }),
         )
         .await;
-        // Core binary isn't present in unit test, so render_current_config directly verifies Merge + Script
-        let _ = save_script;
-        let (rendered, _logs) = state.render_current_config().await?;
-        assert_eq!(
-            rendered.get("mixed-port").and_then(serde_yaml_ng::Value::as_u64),
-            Some(7897)
-        );
-        assert_eq!(
-            rendered.get("allow-lan").and_then(serde_yaml_ng::Value::as_bool),
-            Some(true)
-        );
 
-        // Verify jailed file path blocks parent traversal
+        let (rendered, _logs) = state.render_current_config().await?;
+        assert_eq!(rendered.get("mixed-port").and_then(serde_yaml_ng::Value::as_u64), Some(7897));
+        assert_eq!(rendered.get("allow-lan").and_then(serde_yaml_ng::Value::as_bool), Some(true));
+        assert!(!rendered.contains_key("routing-mark"));
+        if let Some(dns) = rendered.get("dns").and_then(serde_yaml_ng::Value::as_mapping) {
+            assert!(!dns.contains_key("listen"), "privileged :53 dns.listen must be stripped");
+        }
+
         assert!(resolve_jailed_path(&data_dir, "../etc/passwd").is_none());
         assert!(resolve_jailed_path(&data_dir, "icons/test.png").is_some());
 

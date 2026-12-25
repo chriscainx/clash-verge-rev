@@ -1,18 +1,17 @@
 use crate::mihomo::MihomoSupervisor;
 use anyhow::{Context as _, Result, bail};
 use clash_verge_config_render::{
-    ChainItem, ChainType, ITEM_SCRIPT, RenderChain, RenderProfile, RenderSettings, RenderedConfig,
-    ResultLog, SeqMap, render,
+    ChainItem, ChainType, ITEM_SCRIPT, RenderChain, RenderProfile, RenderSettings, RenderedConfig, ResultLog, SeqMap,
+    mihomo_yaml, render,
 };
 use clash_verge_dns_policy::{DnsOverrideState, ProfileDnsSettings, dns_override_source};
-use clash_verge_profile::{
-    CompanionKind, IProfiles, PrfExtra, PrfItem, PrfOption, PrfSelected, ProxyChain,
-};
+use clash_verge_profile::{CompanionKind, IProfiles, PrfExtra, PrfItem, PrfOption, PrfSelected, ProxyChain};
 use clash_verge_proxy_view::{
-    DelayHistory, ProviderSnapshot, ProxyCapabilities, ProxyProviderVehicleType, ProxySnapshot,
-    ProxySubscriptionInfo, ProxyViewInput, ProxyViewV1, runtime_groups,
+    DelayHistory, ProviderSnapshot, ProxyCapabilities, ProxyProviderVehicleType, ProxySnapshot, ProxySubscriptionInfo,
+    ProxyViewInput, ProxyViewV1, runtime_groups,
 };
 use clash_verge_subscription::{decode_subscription, parse_subscription_url};
+use network_interface::NetworkInterfaceConfig as _;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_yaml_ng::{Mapping, Value as YamlValue};
@@ -30,11 +29,11 @@ use tristr::alias::String as TriString;
 
 pub const DEFAULT_MIXED_PORT: u16 = 7897;
 
-pub const ITEM_LOCAL_TEMPLATE: &str = "# Profile Template for Clash Verge\n\nproxies: []\n\nproxy-groups: []\n\nrules: []\n";
+pub const ITEM_LOCAL_TEMPLATE: &str =
+    "# Profile Template for Clash Verge\n\nproxies: []\n\nproxy-groups: []\n\nrules: []\n";
 pub const ITEM_MERGE_TEMPLATE: &str =
     "# Profile Enhancement Merge Template for Clash Verge\n\nprofile:\n  store-selected: true\n";
-pub const ITEM_MERGE_EMPTY_TEMPLATE: &str =
-    "# Profile Enhancement Merge Template for Clash Verge\n\n";
+pub const ITEM_MERGE_EMPTY_TEMPLATE: &str = "# Profile Enhancement Merge Template for Clash Verge\n\n";
 pub const ITEM_RULES_TEMPLATE: &str =
     "# Profile Enhancement Rules Template for Clash Verge\n\nprepend: []\n\nappend: []\n\ndelete: []\n";
 pub const ITEM_PROXIES_TEMPLATE: &str =
@@ -47,6 +46,46 @@ fn local_proxy_endpoint(port: u16) -> String {
     s.push_str("://127.0.0.1:");
     s.push_str(&port.to_string());
     s
+}
+
+pub fn parse_profile_mapping(raw: &str) -> Mapping {
+    mihomo_yaml::parse_profile(raw)
+        .and_then(|p| p.into_mapping())
+        .ok()
+        .flatten()
+        .or_else(|| serde_yaml_ng::from_str::<Mapping>(raw).ok())
+        .unwrap_or_default()
+}
+
+/// Strips root-only Linux socket / netfilter directives and privileged (<1024) DNS listeners
+/// from rendered configs so unprivileged `run-as: package` execution on Synology DSM 7.2+
+/// (including Linux 4.4 kernels on DS920+) never hits `EPERM` or `:53` bind failures.
+fn sanitize_unprivileged_dsm_config(config: &mut Mapping) {
+    if let Some(tun_map) = config.get_mut("tun").and_then(YamlValue::as_mapping_mut) {
+        tun_map.insert("enable".into(), false.into());
+    }
+    for root_only_key in [
+        "routing-mark",
+        "interface-name",
+        "ebpf",
+        "auto-redir",
+        "redir-port",
+        "tproxy-port",
+    ] {
+        config.remove(root_only_key);
+    }
+
+    if let Some(dns_map) = config.get_mut("dns").and_then(YamlValue::as_mapping_mut)
+        && let Some(listen_str) = dns_map.get("listen").and_then(YamlValue::as_str)
+    {
+        let privileged_port = listen_str
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.trim().parse::<u16>().ok())
+            .is_some_and(|port| port < 1024);
+        if privileged_port {
+            dns_map.remove("listen");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,8 +160,8 @@ pub struct AppState {
 
 pub fn make_uid(prefix: &str) -> TriString {
     const ALPHABET: [char; 36] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
-        'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
+        'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
     ];
     format!("{prefix}{}", nanoid::nanoid!(11, &ALPHABET)).into()
 }
@@ -192,17 +231,12 @@ impl AppState {
         self.data_dir.join("dns_config.yaml")
     }
 
-    async fn load_or_init_verge(
-        data_dir: &Path,
-    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+    async fn load_or_init_verge(data_dir: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
         let path = data_dir.join("verge.yaml");
         let mut map = if path.exists() {
             let raw = tokio::fs::read_to_string(&path).await?;
             let yaml_val: YamlValue = serde_yaml_ng::from_str(&raw).unwrap_or(YamlValue::Null);
-            serde_json::to_value(yaml_val)?
-                .as_object()
-                .cloned()
-                .unwrap_or_default()
+            serde_json::to_value(yaml_val)?.as_object().cloned().unwrap_or_default()
         } else {
             serde_json::Map::new()
         };
@@ -217,12 +251,9 @@ impl AppState {
             .or_insert_with(|| serde_json::json!(true));
         map.entry("clash_core")
             .or_insert_with(|| serde_json::json!("verge-mihomo"));
-        map.entry("language")
-            .or_insert_with(|| serde_json::json!("zh"));
-        map.entry("theme_mode")
-            .or_insert_with(|| serde_json::json!("system"));
-        map.entry("traffic_graph")
-            .or_insert_with(|| serde_json::json!(true));
+        map.entry("language").or_insert_with(|| serde_json::json!("zh"));
+        map.entry("theme_mode").or_insert_with(|| serde_json::json!("system"));
+        map.entry("traffic_graph").or_insert_with(|| serde_json::json!(true));
         map.entry("enable_memory_usage")
             .or_insert_with(|| serde_json::json!(true));
 
@@ -231,11 +262,7 @@ impl AppState {
         Ok(map)
     }
 
-    async fn load_or_init_clash(
-        data_dir: &Path,
-        mixed_port: u16,
-        mihomo: &MihomoSupervisor,
-    ) -> Result<Mapping> {
+    async fn load_or_init_clash(data_dir: &Path, mixed_port: u16, mihomo: &MihomoSupervisor) -> Result<Mapping> {
         let path = data_dir.join("clash.yaml");
         let mut mapping = if path.exists() {
             let raw = tokio::fs::read_to_string(&path).await?;
@@ -245,24 +272,18 @@ impl AppState {
         };
 
         mapping.insert("mixed-port".into(), mixed_port.into());
-        mapping
-            .entry("allow-lan".into())
-            .or_insert_with(|| true.into());
-        mapping
-            .entry("bind-address".into())
-            .or_insert_with(|| "*".into());
-        mapping
-            .entry("mode".into())
-            .or_insert_with(|| "rule".into());
-        mapping
-            .entry("log-level".into())
-            .or_insert_with(|| "info".into());
-        mapping
-            .entry("ipv6".into())
-            .or_insert_with(|| false.into());
-        mapping
-            .entry("unified-delay".into())
-            .or_insert_with(|| true.into());
+        mapping.entry("socks-port".into()).or_insert_with(|| 7898.into());
+        mapping.entry("port".into()).or_insert_with(|| 7899.into());
+        mapping.entry("redir-port".into()).or_insert_with(|| 7895.into());
+        mapping.entry("tproxy-port".into()).or_insert_with(|| 7896.into());
+        mapping.entry("allow-lan".into()).or_insert_with(|| true.into());
+        mapping.entry("bind-address".into()).or_insert_with(|| "*".into());
+        mapping.entry("mode".into()).or_insert_with(|| "rule".into());
+        mapping.entry("log-level".into()).or_insert_with(|| "info".into());
+        mapping.entry("ipv6".into()).or_insert_with(|| false.into());
+        mapping.entry("unified-delay".into()).or_insert_with(|| true.into());
+        mapping.insert("external-controller".into(), "".into());
+        mapping.insert("secret".into(), "".into());
 
         let (ctrl_key, ctrl_val) = mihomo.client.controller_yaml_entry();
         mapping.insert(ctrl_key.into(), ctrl_val.into());
@@ -290,12 +311,7 @@ impl AppState {
             if !merge_file.exists() {
                 tokio::fs::write(&merge_file, ITEM_MERGE_TEMPLATE).await?;
             }
-            let mut item = PrfItem::companion(
-                CompanionKind::Merge,
-                "Merge".into(),
-                now,
-                ITEM_MERGE_TEMPLATE.into(),
-            );
+            let mut item = PrfItem::companion(CompanionKind::Merge, "Merge".into(), now, ITEM_MERGE_TEMPLATE.into());
             item.name = Some("Global Merge".into());
             item.file = Some("Merge.yaml".into());
             item.file_data = None;
@@ -307,12 +323,7 @@ impl AppState {
             if !script_file.exists() {
                 tokio::fs::write(&script_file, ITEM_SCRIPT).await?;
             }
-            let mut item = PrfItem::companion(
-                CompanionKind::Script,
-                "Script".into(),
-                now,
-                ITEM_SCRIPT.into(),
-            );
+            let mut item = PrfItem::companion(CompanionKind::Script, "Script".into(), now, ITEM_SCRIPT.into());
             item.name = Some("Global Script".into());
             item.file = Some("Script.js".into());
             item.file_data = None;
@@ -416,7 +427,7 @@ impl AppState {
         let raw = tokio::fs::read_to_string(&path).await.ok()?;
         let data = match itype {
             "script" => ChainType::Script(raw.into()),
-            "merge" => ChainType::Merge(serde_yaml_ng::from_str::<Mapping>(&raw).ok()?),
+            "merge" => ChainType::Merge(parse_profile_mapping(&raw)),
             "rules" => ChainType::Rules(serde_yaml_ng::from_str::<SeqMap>(&raw).ok()?),
             "proxies" => ChainType::Proxies(serde_yaml_ng::from_str::<SeqMap>(&raw).ok()?),
             "groups" => ChainType::Groups(serde_yaml_ng::from_str::<SeqMap>(&raw).ok()?),
@@ -435,35 +446,20 @@ impl AppState {
         let (current_map, current_name, chain, current_item_opt) = if current_uid.is_empty() {
             (Mapping::new(), TriString::default(), RenderChain::default(), None)
         } else if let Ok(item) = profiles.get_item(&current_uid) {
-            let file_path = self
-                .profiles_dir()
-                .join(item.file.as_deref().unwrap_or_default());
-            let raw = tokio::fs::read_to_string(&file_path)
-                .await
-                .unwrap_or_default();
-            let parsed = serde_yaml_ng::from_str::<Mapping>(&raw).unwrap_or_default();
+            let file_path = self.profiles_dir().join(item.file.as_deref().unwrap_or_default());
+            let raw = tokio::fs::read_to_string(&file_path).await.unwrap_or_default();
+            let parsed = parse_profile_mapping(&raw);
             let [merge_uid, script_uid, rules_uid, proxies_uid, groups_uid] = item.chain_refs();
             let chain = RenderChain {
                 merge_item: self.load_chain_item(profiles.get_item(merge_uid).ok()).await,
-                script_item: self
-                    .load_chain_item(profiles.get_item(script_uid).ok())
-                    .await,
+                script_item: self.load_chain_item(profiles.get_item(script_uid).ok()).await,
                 rules_item: self.load_chain_item(profiles.get_item(rules_uid).ok()).await,
-                proxies_item: self
-                    .load_chain_item(profiles.get_item(proxies_uid).ok())
-                    .await,
-                groups_item: self
-                    .load_chain_item(profiles.get_item(groups_uid).ok())
-                    .await,
+                proxies_item: self.load_chain_item(profiles.get_item(proxies_uid).ok()).await,
+                groups_item: self.load_chain_item(profiles.get_item(groups_uid).ok()).await,
                 global_merge: self.load_chain_item(profiles.get_item("Merge").ok()).await,
                 global_script: self.load_chain_item(profiles.get_item("Script").ok()).await,
             };
-            (
-                parsed,
-                item.name.clone().unwrap_or_default(),
-                chain,
-                Some(item.clone()),
-            )
+            (parsed, item.name.clone().unwrap_or_default(), chain, Some(item.clone()))
         } else {
             (Mapping::new(), TriString::default(), RenderChain::default(), None)
         };
@@ -502,6 +498,12 @@ impl AppState {
 
         let mut clash_config = self.clash.read().await.clone();
         clash_config.insert("mixed-port".into(), mixed_port.into());
+        clash_config.entry("socks-port".into()).or_insert_with(|| 7898.into());
+        clash_config.entry("port".into()).or_insert_with(|| 7899.into());
+        clash_config.entry("redir-port".into()).or_insert_with(|| 7895.into());
+        clash_config.entry("tproxy-port".into()).or_insert_with(|| 7896.into());
+        clash_config.insert("external-controller".into(), "".into());
+        clash_config.insert("secret".into(), "".into());
         let (ctrl_key, ctrl_val) = self.mihomo.client.controller_yaml_entry();
         clash_config.insert(ctrl_key.into(), ctrl_val.clone().into());
 
@@ -514,7 +516,7 @@ impl AppState {
             tokio::fs::read_to_string(self.dns_config_path())
                 .await
                 .ok()
-                .and_then(|s| serde_yaml_ng::from_str::<Mapping>(&s).ok())
+                .map(|s| parse_profile_mapping(&s))
         } else {
             None
         };
@@ -552,21 +554,15 @@ impl AppState {
         }
 
         config.insert(ctrl_key.into(), ctrl_val.into());
+        config.insert("external-controller".into(), "".into());
+        config.insert("secret".into(), "".into());
         config.insert("mixed-port".into(), mixed_port.into());
         config.entry("allow-lan".into()).or_insert_with(|| true.into());
-        config
-            .entry("bind-address".into())
-            .or_insert_with(|| "*".into());
-        if let Some(tun_map) = config.get_mut("tun").and_then(YamlValue::as_mapping_mut) {
-            tun_map.insert("enable".into(), false.into());
-        }
+        config.entry("bind-address".into()).or_insert_with(|| "*".into());
+        sanitize_unprivileged_dsm_config(&mut config);
 
         if !discarded_keys.is_empty() {
-            let joined = discarded_keys
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let joined = discarded_keys.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
             *self.discarded_keys_notice.lock() = Some(joined);
         }
 
@@ -603,14 +599,12 @@ impl AppState {
 
         let core_name = self.current_core_name().await;
         if let Err(err) = self.mihomo.start_or_reload(&core_name, &runtime_path).await {
-            self.events
-                .emit("verge://run-state-changed", self.run_state_json());
+            self.events.emit("verge://run-state-changed", self.run_state_json());
             return Err(err);
         }
         self.restore_selected_nodes().await;
 
-        self.events
-            .emit("verge://run-state-changed", self.run_state_json());
+        self.events.emit("verge://run-state-changed", self.run_state_json());
         self.events
             .emit("verge://refresh-clash-config", serde_json::Value::Null);
         self.events
@@ -636,11 +630,7 @@ impl AppState {
             let (Some(group), Some(now)) = (entry.name.as_deref(), entry.now.as_deref()) else {
                 continue;
             };
-            let encoded = percent_encoding::utf8_percent_encode(
-                group,
-                percent_encoding::NON_ALPHANUMERIC,
-            )
-            .to_string();
+            let encoded = percent_encoding::utf8_percent_encode(group, percent_encoding::NON_ALPHANUMERIC).to_string();
             let _ = self
                 .mihomo
                 .client
@@ -692,18 +682,19 @@ impl AppState {
 
         let use_self_proxy = option.and_then(|o| o.self_proxy).unwrap_or(false);
         let use_with_proxy = option.and_then(|o| o.with_proxy).unwrap_or(false);
+        let own_port = self.current_mixed_port().await;
 
         if use_self_proxy && self.mihomo.telemetry.is_running() {
-            let port = self.current_mixed_port().await;
-            builder = builder.proxy(reqwest::Proxy::all(local_proxy_endpoint(port))?);
+            builder = builder.proxy(reqwest::Proxy::all(local_proxy_endpoint(own_port))?);
         } else if use_with_proxy {
-            if let Some(sys_proxy_url) = read_dsm_system_proxy() {
+            if let Some(sys_proxy_url) = read_dsm_external_proxy(Some(own_port)) {
                 if let Ok(p) = reqwest::Proxy::all(&sys_proxy_url) {
                     builder = builder.proxy(p);
                 }
             } else if self.mihomo.telemetry.is_running() {
-                let port = self.current_mixed_port().await;
-                builder = builder.proxy(reqwest::Proxy::all(local_proxy_endpoint(port))?);
+                builder = builder.proxy(reqwest::Proxy::all(local_proxy_endpoint(own_port))?);
+            } else {
+                builder = builder.no_proxy();
             }
         } else {
             builder = builder.no_proxy();
@@ -724,16 +715,14 @@ impl AppState {
         Option<TriString>,
         TriString,
     )> {
-        let parsed_url = parse_subscription_url(raw_url)
-            .map_err(|e| anyhow::anyhow!("Invalid subscription URL: {e}"))?;
+        let parsed_url =
+            parse_subscription_url(raw_url).map_err(|e| anyhow::anyhow!("Invalid subscription URL: {e}"))?;
 
         let client = self.build_http_client(option).await?;
         let resp = match client.get(parsed_url.as_str()).send().await {
             Ok(r) => r,
             Err(first_err) => {
-                if self.mihomo.telemetry.is_running()
-                    && !option.and_then(|o| o.self_proxy).unwrap_or(false)
-                {
+                if self.mihomo.telemetry.is_running() && !option.and_then(|o| o.self_proxy).unwrap_or(false) {
                     let mut fallback_opt = option.cloned().unwrap_or_default();
                     fallback_opt.self_proxy = Some(true);
                     let proxy_client = self.build_http_client(Some(&fallback_opt)).await?;
@@ -766,14 +755,7 @@ impl AppState {
         let home = doc.home.map(TriString::from);
         let body: TriString = doc.body.into();
 
-        Ok((
-            parsed_url,
-            doc.filename,
-            extra,
-            doc.update_interval_minutes,
-            home,
-            body,
-        ))
+        Ok((parsed_url, doc.filename, extra, doc.update_interval_minutes, home, body))
     }
 
     pub async fn build_proxy_view(&self) -> Result<ProxyViewV1> {
@@ -854,7 +836,28 @@ impl AppState {
     }
 }
 
-pub fn read_dsm_system_proxy() -> Option<String> {
+fn is_self_nas_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1" || trimmed == "0.0.0.0" {
+        return true;
+    }
+    if let Ok(ifaces) = network_interface::NetworkInterface::show() {
+        for ni in ifaces {
+            for addr in ni.addr {
+                let ip = match addr {
+                    network_interface::Addr::V4(v4) => v4.ip.to_string(),
+                    network_interface::Addr::V6(v6) => v6.ip.to_string(),
+                };
+                if ip == trimmed {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn read_dsm_external_proxy(exclude_own_port: Option<u16>) -> Option<String> {
     let content = std::fs::read_to_string("/etc/proxy.conf").ok()?;
     let mut enabled = false;
     let mut host = String::new();
@@ -876,6 +879,12 @@ pub fn read_dsm_system_proxy() -> Option<String> {
         }
     }
     if enabled && !host.is_empty() && !port.is_empty() {
+        if let (Some(own_p), Ok(cfg_p)) = (exclude_own_port, port.parse::<u16>())
+            && own_p == cfg_p
+            && is_self_nas_host(&host)
+        {
+            return None;
+        }
         let mut s = String::from("http");
         s.push_str("://");
         s.push_str(&host);
@@ -887,12 +896,12 @@ pub fn read_dsm_system_proxy() -> Option<String> {
     }
 }
 
+pub fn read_dsm_system_proxy() -> Option<String> {
+    read_dsm_external_proxy(None)
+}
+
 fn parse_proxy_snapshot(fallback_name: &str, v: &serde_json::Value) -> ProxySnapshot {
-    let str_field = |k: &str| {
-        v.get(k)
-            .and_then(serde_json::Value::as_str)
-            .map(TriString::from)
-    };
+    let str_field = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(TriString::from);
     let bool_field = |k: &str| v.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
 
     let history = v
@@ -901,11 +910,7 @@ fn parse_proxy_snapshot(fallback_name: &str, v: &serde_json::Value) -> ProxySnap
         .map(|arr| {
             arr.iter()
                 .map(|h| DelayHistory {
-                    time: h
-                        .get("time")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .into(),
+                    time: h.get("time").and_then(serde_json::Value::as_str).unwrap_or("").into(),
                     delay: h
                         .get("delay")
                         .and_then(serde_json::Value::as_u64)
@@ -916,15 +921,12 @@ fn parse_proxy_snapshot(fallback_name: &str, v: &serde_json::Value) -> ProxySnap
         })
         .unwrap_or_default();
 
-    let all = v
-        .get("all")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(TriString::from)
-                .collect()
-        });
+    let all = v.get("all").and_then(serde_json::Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(TriString::from)
+            .collect()
+    });
 
     let dialer = str_field("dialer-proxy").filter(|s| !s.is_empty());
 
@@ -951,11 +953,7 @@ fn parse_proxy_snapshot(fallback_name: &str, v: &serde_json::Value) -> ProxySnap
 }
 
 fn parse_provider_snapshot(v: &serde_json::Value) -> Option<ProviderSnapshot> {
-    let vehicle_type = match v
-        .get("vehicleType")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-    {
+    let vehicle_type = match v.get("vehicleType").and_then(serde_json::Value::as_str).unwrap_or("") {
         "HTTP" | "http" => ProxyProviderVehicleType::Http,
         "File" | "file" => ProxyProviderVehicleType::File,
         "Inline" | "inline" => ProxyProviderVehicleType::Inline,
@@ -968,10 +966,7 @@ fn parse_provider_snapshot(v: &serde_json::Value) -> Option<ProviderSnapshot> {
         .map(|arr| {
             arr.iter()
                 .map(|p| {
-                    let name = p
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
+                    let name = p.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
                     parse_proxy_snapshot(name, p)
                 })
                 .collect()
@@ -1008,10 +1003,7 @@ fn parse_provider_snapshot(v: &serde_json::Value) -> Option<ProviderSnapshot> {
 
 pub const CHAIN_PREFIX: &str = "🔗\u{2009}";
 
-fn build_dialer_chain(
-    chain: &ProxyChain,
-    originals: &HashMap<&str, &YamlValue>,
-) -> Option<Vec<YamlValue>> {
+fn build_dialer_chain(chain: &ProxyChain, originals: &HashMap<&str, &YamlValue>) -> Option<Vec<YamlValue>> {
     let (entry, hops) = chain.nodes.split_first()?;
     originals.get(entry.as_str())?;
     let mut previous = entry.to_string();

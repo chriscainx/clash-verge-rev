@@ -80,35 +80,37 @@ export async function open(
     }
 
     input.addEventListener('cancel', () => finish(null))
-    input.addEventListener('change', async () => {
-      const files = input.files ? Array.from(input.files) : []
-      if (files.length === 0) {
-        finish(null)
-        return
-      }
-      try {
-        const mapped: string[] = []
-        for (const file of files) {
-          const lower = file.name.toLowerCase()
-          if (lower.endsWith('.zip')) {
-            // Backup archive import requires a real staged path on the daemon filesystem
-            mapped.push(await uploadServerStagingFile('/backup/upload', file))
-          } else if (
-            lower.endsWith('.png') ||
-            lower.endsWith('.ico') ||
-            lower.endsWith('.svg') ||
-            lower.endsWith('.webp')
-          ) {
-            mapped.push(await uploadServerStagingFile('/icon/upload', file))
-          } else {
-            mapped.push(registerVirtualFile(file))
-          }
+    input.addEventListener('change', () => {
+      void (async () => {
+        const files = input.files ? Array.from(input.files) : []
+        if (files.length === 0) {
+          finish(null)
+          return
         }
-        finish(options?.multiple ? mapped : (mapped[0] ?? null))
-      } catch (err) {
-        console.error('[dsm-shim] Failed to stage selected file:', err)
-        finish(null)
-      }
+        try {
+          const mapped: string[] = []
+          for (const file of files) {
+            const lower = file.name.toLowerCase()
+            if (lower.endsWith('.zip')) {
+              // Backup archive import requires a real staged path on the daemon filesystem
+              mapped.push(await uploadServerStagingFile('/backup/upload', file))
+            } else if (
+              lower.endsWith('.png') ||
+              lower.endsWith('.ico') ||
+              lower.endsWith('.svg') ||
+              lower.endsWith('.webp')
+            ) {
+              mapped.push(await uploadServerStagingFile('/icon/upload', file))
+            } else {
+              mapped.push(registerVirtualFile(file))
+            }
+          }
+          finish(options?.multiple ? mapped : (mapped[0] ?? null))
+        } catch (err) {
+          console.error('[dsm-shim] Failed to stage selected file:', err)
+          finish(null)
+        }
+      })()
     })
 
     document.body.appendChild(input)

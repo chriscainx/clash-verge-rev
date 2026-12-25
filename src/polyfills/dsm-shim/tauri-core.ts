@@ -1,6 +1,7 @@
 import {
+  buildDsmApiUrl,
   dsmFetch,
-  getApiBase,
+  getCachedSynoToken,
   notifyPiggybackedEvents,
   type DispatchedEvent,
   writeClipboardFallback,
@@ -52,7 +53,7 @@ export async function invoke<T = unknown>(
     const filename = args.filename
     const res = await dsmFetch(
       `/backup/export?filename=${encodeURIComponent(filename)}`,
-      { method: 'GET' },
+      { method: 'GET', timeoutMs: 60_000 },
     )
     if (!res.ok) {
       throw new Error(`Failed to export backup (${res.status})`)
@@ -70,14 +71,22 @@ export async function invoke<T = unknown>(
   }
 
   const channels = collectChannels(args)
+  // Longer timeout for subscription downloads, WebDAV sync, and media unlock probes
+  const isLongTask =
+    cmd.includes('profile') ||
+    cmd.includes('backup') ||
+    cmd.includes('webdav') ||
+    cmd.includes('unlock') ||
+    cmd.includes('geo')
   const res = await dsmFetch(`/invoke/${encodeURIComponent(cmd)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(args ?? {}),
+    timeoutMs: isLongTask ? 60_000 : 15_000,
   })
 
   const text = await res.text()
-  let parsed: InvokeEnvelope<T> | null = null
+  let parsed: InvokeEnvelope<T> | null
   try {
     parsed = text ? (JSON.parse(text) as InvokeEnvelope<T>) : null
   } catch {
@@ -137,5 +146,8 @@ export function convertFileSrc(filePath: string, _protocol = 'asset'): string {
   ) {
     return filePath
   }
-  return `${getApiBase()}/file?path=${encodeURIComponent(filePath)}`
+  return buildDsmApiUrl(
+    `/file?path=${encodeURIComponent(filePath)}`,
+    getCachedSynoToken(),
+  )
 }

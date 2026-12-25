@@ -45,15 +45,28 @@ export const setPreloadConfig = (config: IVergeConfig | null) => {
 
 export const getPreloadConfig = () => vergeConfigCache
 
+const PRELOAD_TIMEOUT_MS = 3000
+
 const preloadConfig = async () => {
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const config = await getVergeConfig()
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        console.warn(
+          `[preload.ts] getVergeConfig timed out after ${PRELOAD_TIMEOUT_MS}ms; continuing UI mount`,
+        )
+        resolve(null)
+      }, PRELOAD_TIMEOUT_MS)
+    })
+    const config = await Promise.race([getVergeConfig(), timeoutPromise])
     setPreloadConfig(config)
     return config
   } catch (error) {
     console.warn('[preload.ts] Failed to read Verge config:', error)
     setPreloadConfig(null)
     return null
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 

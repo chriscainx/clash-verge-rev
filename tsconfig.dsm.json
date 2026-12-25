@@ -1,0 +1,26 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"],
+      "@root/*": ["./*"],
+      "@tauri-apps/api/core": ["./src/polyfills/dsm-shim/tauri-core.ts"],
+      "@tauri-apps/api/event": ["./src/polyfills/dsm-shim/tauri-event.ts"],
+      "@tauri-apps/api/window": ["./src/polyfills/dsm-shim/tauri-window.ts"],
+      "@tauri-apps/api/webviewWindow": ["./src/polyfills/dsm-shim/tauri-window.ts"],
+      "@tauri-apps/api/app": ["./src/polyfills/dsm-shim/tauri-app.ts"],
+      "@tauri-apps/api/path": ["./src/polyfills/dsm-shim/tauri-path.ts"],
+      "@tauri-apps/plugin-dialog": ["./src/polyfills/dsm-shim/tauri-plugins.ts"],
+      "@tauri-apps/plugin-fs": ["./src/polyfills/dsm-shim/tauri-plugins.ts"],
+      "@tauri-apps/plugin-clipboard-manager": ["./src/polyfills/dsm-shim/tauri-plugins.ts"],
+      "@tauri-apps/plugin-opener": ["./src/polyfills/dsm-shim/tauri-plugins.ts"],
+      "@tauri-apps/plugin-http": ["./src/polyfills/dsm-shim/tauri-plugins.ts"],
+      "@tauri-apps/plugin-updater": ["./src/polyfills/dsm-shim/tauri-plugins.ts"],
+      "tauri-plugin-mihomo-api": ["./src/polyfills/dsm-shim/tauri-mihomo.ts"]
+    }
+  },
+  "exclude": [
+    "./src/**/*.test.ts",
+    "./src/**/*.test.tsx"
+  ]
+}

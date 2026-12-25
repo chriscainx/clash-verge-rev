@@ -129,6 +129,7 @@ const ProxyControlSwitches = ({
   noRightPadding = false,
 }: ProxySwitchProps) => {
   const { t } = useTranslation()
+  const theme = useTheme()
   const { verge, patchVerge } = useVerge()
   const { uninstallServiceAndStartSidecar } = useServiceUninstaller()
   const { indicator: systemProxyIndicator, toggleSystemProxy } =
@@ -177,7 +178,6 @@ const ProxyControlSwitches = ({
     if (isTunMode) return null
     const mixedPort = verge?.verge_mixed_port ?? 7897
     const coreRunning = runState.mode !== 'NotRunning'
-    const theme = useTheme()
     return (
       <Box sx={{ width: '100%', pr: noRightPadding ? 1 : 2 }}>
         <Box

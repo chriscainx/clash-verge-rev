@@ -1,6 +1,6 @@
 // Synology DSM 7.2+ native desktop window registration for Clash Verge Rev.
-// Embeds /webman/3rdparty/clash-verge/index.html inside a draggable, resizable
-// SYNO.SDS.AppWindow so requests reuse the active DSM session & SynoToken with zero extra login.
+// Uses a relative iframe URL (`webman/3rdparty/clash-verge/index.html?t=...`) so DSM
+// Login Portal aliases (`/alias/`) and SPK upgrades work cleanly without stale HTML cache.
 Ext.ns('SYNO.SDS.ClashVerge');
 
 Ext.define('SYNO.SDS.ClashVerge.Instance', {
@@ -14,9 +14,12 @@ Ext.define('SYNO.SDS.ClashVerge.Instance', {
 Ext.define('SYNO.SDS.ClashVerge.MainWindow', {
     extend: 'SYNO.SDS.AppWindow',
     constructor: function (config) {
-        var tokenQuery = (window.SYNO && SYNO.SDS && SYNO.SDS.Session && SYNO.SDS.Session.SynoToken)
-            ? ('?SynoToken=' + encodeURIComponent(SYNO.SDS.Session.SynoToken))
+        var token = (window.SYNO && SYNO.SDS && SYNO.SDS.Session && SYNO.SDS.Session.SynoToken)
+            ? SYNO.SDS.Session.SynoToken
             : '';
+        var qs = '?t=' + Date.now() + (token ? ('&SynoToken=' + encodeURIComponent(token)) : '');
+        var isLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+        var bg = isLight ? '#f5f5f5' : '#2e303d';
         var cfg = Ext.apply(
             {
                 resizable: true,
@@ -34,10 +37,10 @@ Ext.define('SYNO.SDS.ClashVerge.MainWindow', {
                         xtype: 'box',
                         autoEl: {
                             tag: 'iframe',
-                            src: '/webman/3rdparty/clash-verge/index.html' + tokenQuery,
+                            src: 'webman/3rdparty/clash-verge/index.html' + qs,
                             frameborder: '0',
-                            allow: 'clipboard-read; clipboard-write',
-                            style: 'width:100%; height:100%; border:none; display:block;'
+                            allow: 'clipboard-write',
+                            style: 'width:100%; height:100%; border:none; display:block; background:' + bg + ';'
                         }
                     }
                 ]

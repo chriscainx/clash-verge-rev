@@ -23,6 +23,8 @@ use tokio::{
 };
 
 const MAX_LOG_RING: usize = 1000;
+const DSM_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+const DSM_CA_DIR: &str = "/etc/ssl/certs";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrafficPoint {
@@ -130,11 +132,7 @@ impl RuntimeTelemetry {
     }
 
     pub fn all_formatted_logs(&self) -> Vec<String> {
-        self.logs
-            .lock()
-            .iter()
-            .map(|entry| entry.formatted.clone())
-            .collect()
+        self.logs.lock().iter().map(|entry| entry.formatted.clone()).collect()
     }
 
     pub fn is_running(&self) -> bool {
@@ -177,8 +175,7 @@ impl MihomoClient {
         #[cfg(not(unix))]
         {
             let _ = data_dir;
-            let addr = std::env::var("VERGE_DEV_MIHOMO_TCP")
-                .unwrap_or_else(|_| "127.0.0.1:19097".to_owned());
+            let addr = std::env::var("VERGE_DEV_MIHOMO_TCP").unwrap_or_else(|_| "127.0.0.1:19097".to_owned());
             Self {
                 endpoint: ControllerEndpoint::Tcp(addr),
             }
@@ -188,30 +185,19 @@ impl MihomoClient {
     pub fn controller_yaml_entry(&self) -> (&'static str, String) {
         match &self.endpoint {
             #[cfg(unix)]
-            ControllerEndpoint::Unix(path) => (
-                "external-controller-unix",
-                path.to_string_lossy().into_owned(),
-            ),
+            ControllerEndpoint::Unix(path) => ("external-controller-unix", path.to_string_lossy().into_owned()),
             ControllerEndpoint::Tcp(addr) => ("external-controller", addr.clone()),
         }
     }
 
-    async fn send_raw(
-        &self,
-        method: Method,
-        path_and_query: &str,
-        body: Option<Bytes>,
-    ) -> Result<hyper::Response<Incoming>> {
+    async fn send_raw(&self, method: Method, path_and_query: &str, body: Option<Bytes>) -> Result<hyper::Response<Incoming>> {
         let uri = if path_and_query.starts_with('/') {
             path_and_query.to_owned()
         } else {
             format!("/{path_and_query}")
         };
 
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(&uri)
-            .header("Host", "localhost");
+        let mut req_builder = Request::builder().method(method).uri(&uri).header("Host", "localhost");
         let payload = if let Some(b) = body {
             req_builder = req_builder.header("Content-Type", "application/json");
             Full::new(b)
@@ -225,9 +211,7 @@ impl MihomoClient {
             ControllerEndpoint::Unix(sock_path) => {
                 let stream = tokio::net::UnixStream::connect(sock_path)
                     .await
-                    .with_context(|| {
-                        format!("failed to connect to mihomo socket {}", sock_path.display())
-                    })?;
+                    .with_context(|| format!("failed to connect to mihomo socket {}", sock_path.display()))?;
                 let io = TokioIo::new(stream);
                 let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
                 tokio::spawn(async move {
@@ -249,18 +233,10 @@ impl MihomoClient {
         }
     }
 
-    pub async fn request_bytes(
-        &self,
-        method: Method,
-        path_and_query: &str,
-        body: Option<Bytes>,
-    ) -> Result<(StatusCode, Bytes)> {
-        let resp = tokio::time::timeout(
-            Duration::from_secs(20),
-            self.send_raw(method, path_and_query, body),
-        )
-        .await
-        .context("mihomo API request timed out")??;
+    pub async fn request_bytes(&self, method: Method, path_and_query: &str, body: Option<Bytes>) -> Result<(StatusCode, Bytes)> {
+        let resp = tokio::time::timeout(Duration::from_secs(20), self.send_raw(method, path_and_query, body))
+            .await
+            .context("mihomo API request timed out")??;
         let status = resp.status();
         let collected = resp.into_body().collect().await?.to_bytes();
         Ok((status, collected))
@@ -277,15 +253,9 @@ impl MihomoClient {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    pub async fn put_json(
-        &self,
-        path_and_query: &str,
-        payload: &serde_json::Value,
-    ) -> Result<()> {
+    pub async fn put_json(&self, path_and_query: &str, payload: &serde_json::Value) -> Result<()> {
         let body = Bytes::from(serde_json::to_vec(payload)?);
-        let (status, bytes) = self
-            .request_bytes(Method::PUT, path_and_query, Some(body))
-            .await?;
+        let (status, bytes) = self.request_bytes(Method::PUT, path_and_query, Some(body)).await?;
         if !status.is_success() {
             bail!(
                 "mihomo PUT {path_and_query} failed ({status}): {}",
@@ -295,15 +265,9 @@ impl MihomoClient {
         Ok(())
     }
 
-    pub async fn patch_json(
-        &self,
-        path_and_query: &str,
-        payload: &serde_json::Value,
-    ) -> Result<()> {
+    pub async fn patch_json(&self, path_and_query: &str, payload: &serde_json::Value) -> Result<()> {
         let body = Bytes::from(serde_json::to_vec(payload)?);
-        let (status, bytes) = self
-            .request_bytes(Method::PATCH, path_and_query, Some(body))
-            .await?;
+        let (status, bytes) = self.request_bytes(Method::PATCH, path_and_query, Some(body)).await?;
         if !status.is_success() {
             bail!(
                 "mihomo PATCH {path_and_query} failed ({status}): {}",
@@ -314,9 +278,7 @@ impl MihomoClient {
     }
 
     pub async fn delete(&self, path_and_query: &str) -> Result<()> {
-        let (status, bytes) = self
-            .request_bytes(Method::DELETE, path_and_query, None)
-            .await?;
+        let (status, bytes) = self.request_bytes(Method::DELETE, path_and_query, None).await?;
         if !status.is_success() {
             bail!(
                 "mihomo DELETE {path_and_query} failed ({status}): {}",
@@ -324,6 +286,29 @@ impl MihomoClient {
             );
         }
         Ok(())
+    }
+}
+
+fn configure_mihomo_env(cmd: &mut Command, data_dir: &Path) {
+    cmd.current_dir(data_dir)
+        .env("HOME", data_dir)
+        .env("SAFE_PATHS", data_dir)
+        // Scrub any inherited DSM system proxy variables so Mihomo never loops its own
+        // outbound DoH/provider/healthcheck traffic back into 127.0.0.1:7897.
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy");
+
+    if Path::new(DSM_CA_BUNDLE).exists() {
+        cmd.env("SSL_CERT_FILE", DSM_CA_BUNDLE);
+    }
+    if Path::new(DSM_CA_DIR).is_dir() {
+        cmd.env("SSL_CERT_DIR", DSM_CA_DIR);
     }
 }
 
@@ -370,22 +355,16 @@ impl MihomoSupervisor {
     pub async fn validate_config(&self, core_name: &str, config_path: &Path) -> Result<(), String> {
         let bin = self.resolve_core_binary(core_name);
         if !bin.exists() {
-            // Allow graceful validation skip if binary isn't staged in unit tests
             return Ok(());
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(10),
-            Command::new(&bin)
-                .arg("-t")
-                .arg("-d")
-                .arg(&self.data_dir)
-                .arg("-f")
-                .arg(config_path)
-                .output(),
-        )
-        .await
-        .map_err(|_| "Mihomo config validation timed out".to_owned())?
-        .map_err(|e| format!("Failed to invoke {}: {e}", bin.display()))?;
+        let mut cmd = Command::new(&bin);
+        configure_mihomo_env(&mut cmd, &self.data_dir);
+        cmd.arg("-t").arg("-d").arg(&self.data_dir).arg("-f").arg(config_path);
+
+        let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+            .await
+            .map_err(|_| "Mihomo config validation timed out".to_owned())?
+            .map_err(|e| format!("Failed to invoke {}: {e}", bin.display()))?;
 
         if out.status.success() {
             Ok(())
@@ -399,12 +378,7 @@ impl MihomoSupervisor {
         }
     }
 
-    pub async fn start_or_reload(
-        self: &Arc<Self>,
-        core_name: &str,
-        runtime_yaml_path: &Path,
-    ) -> Result<()> {
-        // Check if existing child is still alive and responsive
+    pub async fn start_or_reload(self: &Arc<Self>, core_name: &str, runtime_yaml_path: &Path) -> Result<()> {
         let mut child_guard = self.child.lock().await;
         let still_alive = if let Some(child) = child_guard.as_mut() {
             matches!(child.try_wait(), Ok(None))
@@ -418,17 +392,11 @@ impl MihomoSupervisor {
                 "path": runtime_yaml_path.to_string_lossy(),
                 "payload": ""
             });
-            if self
-                .client
-                .put_json("/configs?force=true", &reload_payload)
-                .await
-                .is_ok()
-            {
+            if self.client.put_json("/configs?force=true", &reload_payload).await.is_ok() {
                 self.telemetry.set_running(true);
                 self.telemetry.set_error(None);
                 return Ok(());
             }
-            // Reload failed -> full restart
             self.stop().await;
             child_guard = self.child.lock().await;
         }
@@ -448,6 +416,7 @@ impl MihomoSupervisor {
         }
 
         let mut cmd = Command::new(&bin);
+        configure_mihomo_env(&mut cmd, &self.data_dir);
         cmd.arg("-d")
             .arg(&self.data_dir)
             .arg("-f")
@@ -487,7 +456,6 @@ impl MihomoSupervisor {
         *child_guard = Some(spawned);
         drop(child_guard);
 
-        // Wait up to 12 seconds for mihomo controller socket to accept /version
         let mut ready = false;
         for _ in 0..80 {
             if self.client.get_json("/version").await.is_ok() {
@@ -535,7 +503,6 @@ impl MihomoSupervisor {
             h.abort();
         }
 
-        // 1. /traffic stream
         {
             let sup = Arc::clone(self);
             let jh = tokio::spawn(async move {
@@ -548,17 +515,9 @@ impl MihomoSupervisor {
                                 buf.extend_from_slice(&data);
                                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                                     let line: Vec<u8> = buf.drain(..=pos).collect();
-                                    if let Ok(val) =
-                                        serde_json::from_slice::<serde_json::Value>(&line)
-                                    {
-                                        let up = val
-                                            .get("up")
-                                            .and_then(serde_json::Value::as_u64)
-                                            .unwrap_or(0);
-                                        let down = val
-                                            .get("down")
-                                            .and_then(serde_json::Value::as_u64)
-                                            .unwrap_or(0);
+                                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line) {
+                                        let up = val.get("up").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                                        let down = val.get("down").and_then(serde_json::Value::as_u64).unwrap_or(0);
                                         sup.telemetry.record_traffic(up, down);
                                     }
                                 }
@@ -571,7 +530,6 @@ impl MihomoSupervisor {
             handles.push(jh.abort_handle());
         }
 
-        // 2. /memory stream
         {
             let sup = Arc::clone(self);
             let jh = tokio::spawn(async move {
@@ -584,16 +542,9 @@ impl MihomoSupervisor {
                                 buf.extend_from_slice(&data);
                                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                                     let line: Vec<u8> = buf.drain(..=pos).collect();
-                                    if let Ok(val) =
-                                        serde_json::from_slice::<serde_json::Value>(&line)
-                                    {
-                                        let inuse = val
-                                            .get("inuse")
-                                            .and_then(serde_json::Value::as_u64)
-                                            .unwrap_or(0);
-                                        let oslimit = val
-                                            .get("oslimit")
-                                            .and_then(serde_json::Value::as_u64);
+                                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line) {
+                                        let inuse = val.get("inuse").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                                        let oslimit = val.get("oslimit").and_then(serde_json::Value::as_u64);
                                         sup.telemetry.record_memory(inuse, oslimit);
                                     }
                                 }
@@ -606,16 +557,11 @@ impl MihomoSupervisor {
             handles.push(jh.abort_handle());
         }
 
-        // 3. /logs?level=info stream
         {
             let sup = Arc::clone(self);
             let jh = tokio::spawn(async move {
                 loop {
-                    if let Ok(resp) = sup
-                        .client
-                        .send_raw(Method::GET, "/logs?level=info", None)
-                        .await
-                    {
+                    if let Ok(resp) = sup.client.send_raw(Method::GET, "/logs?level=info", None).await {
                         let mut body = resp.into_body();
                         let mut buf = Vec::new();
                         while let Some(Ok(frame)) = body.frame().await {
@@ -623,9 +569,7 @@ impl MihomoSupervisor {
                                 buf.extend_from_slice(&data);
                                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                                     let line: Vec<u8> = buf.drain(..=pos).collect();
-                                    if let Ok(val) =
-                                        serde_json::from_slice::<serde_json::Value>(&line)
-                                    {
+                                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&line) {
                                         let kind = val
                                             .get("type")
                                             .and_then(serde_json::Value::as_str)

@@ -1,20 +1,23 @@
 use anyhow::{Context as _, Result};
 #[cfg(unix)]
-use clash_verge_dsm::auth;
+use clash_verge_dsm::auth::{self, PeerCredExt, PeerCredUnixListener};
 use clash_verge_dsm::{build_router, state::AppState};
 use std::{env, path::PathBuf, sync::Arc};
 
 #[cfg(unix)]
 fn lookup_http_gid() -> Option<libc::gid_t> {
-    use std::ffi::CString;
-    let name = CString::new("http").ok()?;
-    // SAFETY: getgrnam is called during single-threaded startup setup with a valid C string.
-    let grp_ptr = unsafe { libc::getgrnam(name.as_ptr()) };
-    if grp_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { (*grp_ptr).gr_gid })
+    if let Ok(group) = std::fs::read_to_string("/etc/group") {
+        for line in group.lines() {
+            let mut parts = line.split(':');
+            if parts.next() == Some("http") {
+                let _pw = parts.next();
+                if let Some(gid) = parts.next().and_then(|g| g.parse::<libc::gid_t>().ok()) {
+                    return Some(gid);
+                }
+            }
+        }
     }
+    None
 }
 
 #[cfg(unix)]
@@ -25,7 +28,7 @@ fn apply_http_group_access(path: &std::path::Path, group_mode: u32, fallback_mod
     if let Some(http_gid) = lookup_http_gid()
         && let Ok(c_path) = CString::new(path.as_os_str().as_bytes())
     {
-        // SAFETY: c_path is a valid NUL-terminated path; -1 (uid_t::MAX) preserves current owner UID.
+        // SAFETY: c_path is a valid NUL-terminated path; uid_t::MAX (-1) preserves current owner UID.
         let rc = unsafe { libc::chown(c_path.as_ptr(), libc::uid_t::MAX, http_gid) };
         if rc == 0 {
             chowned = true;
@@ -43,13 +46,11 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/var/packages/clash-verge/var"));
 
-    let bin_dir = env::var("VERGE_BIN_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            env::var("SYNOPKG_PKGDEST")
-                .map(|p| PathBuf::from(p).join("bin"))
-                .unwrap_or_else(|_| PathBuf::from("/var/packages/clash-verge/target/bin"))
-        });
+    let bin_dir = env::var("VERGE_BIN_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        env::var("SYNOPKG_PKGDEST")
+            .map(|p| PathBuf::from(p).join("bin"))
+            .unwrap_or_else(|_| PathBuf::from("/var/packages/clash-verge/target/bin"))
+    });
 
     eprintln!(
         "[verge-dsm-daemon] Bootstrapping data_dir={} bin_dir={}",
@@ -62,8 +63,6 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        // 0711 allows DSM synoscgi (http) to traverse into var/ to reach verge.sock and .cgi-ipc.secret
-        // without allowing any other user to list profiles/ or config files.
         let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o711));
 
         let secret = auth::init_cgi_ipc_secret();
@@ -81,11 +80,9 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| data_dir.join("verge.sock"));
 
         let _ = tokio::fs::remove_file(&sock_path).await;
-        let listener = tokio::net::UnixListener::bind(&sock_path)
+        let inner_listener = tokio::net::UnixListener::bind(&sock_path)
             .with_context(|| format!("failed to bind Unix socket {}", sock_path.display()))?;
 
-        // Prefer 0660 owned by <package>:http (via conf/privilege join-groupname: http);
-        // fall back to 0666 if http group chown isn't permitted (auth middleware still guards all routes).
         apply_http_group_access(&sock_path, 0o660, 0o666);
 
         eprintln!(
@@ -94,10 +91,11 @@ async fn main() -> Result<()> {
             state.current_mixed_port().await
         );
 
+        let listener = PeerCredUnixListener { inner: inner_listener };
         let shutdown_state = Arc::clone(&state);
         let sock_cleanup = sock_path.clone();
         let secret_cleanup = data_dir.join(".cgi-ipc.secret");
-        axum::serve(listener, app)
+        axum::serve(listener, app.into_make_service_with_connect_info::<PeerCredExt>())
             .with_graceful_shutdown(async move {
                 wait_for_shutdown_signal().await;
                 eprintln!("[verge-dsm-daemon] Shutting down Mihomo sidecar...");
@@ -110,8 +108,7 @@ async fn main() -> Result<()> {
 
     #[cfg(not(unix))]
     {
-        let tcp_addr =
-            env::var("VERGE_DEV_TCP").unwrap_or_else(|_| "127.0.0.1:19099".to_owned());
+        let tcp_addr = env::var("VERGE_DEV_TCP").unwrap_or_else(|_| "127.0.0.1:19099".to_owned());
         let listener = tokio::net::TcpListener::bind(&tcp_addr)
             .await
             .with_context(|| format!("failed to bind dev TCP {tcp_addr}"))?;

@@ -84,10 +84,14 @@ jobs:
         include:
           - dsm_arch: x86_64
             rust_target: x86_64-unknown-linux-musl
+            rustflags: '-C target-cpu=x86-64 -C strip=symbols'
+            cflags: '-march=x86-64'
             mihomo_primary: mihomo-linux-amd64-v1
             mihomo_fallback: mihomo-linux-amd64-compatible
           - dsm_arch: aarch64
             rust_target: aarch64-unknown-linux-musl
+            rustflags: '-C strip=symbols'
+            cflags: ''
             mihomo_primary: mihomo-linux-arm64
             mihomo_fallback: mihomo-linux-arm64
     steps:
@@ -109,7 +113,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: 'v1-dsm-rust'
+          prefix-key: 'v2-dsm-rust'
           shared-key: 'dsm-${{ matrix.rust_target }}'
           workspaces: |
             . -> target
@@ -130,7 +134,9 @@ jobs:
 
       - name: Compile static musl binaries (verge-dsm-daemon & api-cgi)
         env:
-          RUSTFLAGS: '-C strip=symbols'
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CFLAGS: ${{ matrix.cflags }}
+          CXXFLAGS: ${{ matrix.cflags }}
         run: |
           cargo zigbuild --release --target ${{ matrix.rust_target }} -p clash-verge-dsm --bins
           DAEMON="target/${{ matrix.rust_target }}/release/verge-dsm-daemon"
@@ -161,7 +167,7 @@ jobs:
       - name: Assemble & validate Synology DSM 7.2+ SPK
         run: |
           set -euo pipefail
-          VERGE_VER="${{ needs.web-and-geodata.outputs.verge_version }}"
+          VERGE_VER="${{ needs.web-and-geodata.outputs.verge_version }}-4"
           OUT_SPK="clash-verge-dsm7-${{ matrix.dsm_arch }}-${VERGE_VER}.spk"
           chmod +x packaging/synology/build_spk.sh
           ./packaging/synology/build_spk.sh \
@@ -201,7 +207,7 @@ jobs:
             echo "::error::Inner package.tgz contains './' prefix entries"
             exit 1
           fi
-          for req in bin/verge-dsm-daemon bin/verge-mihomo ui/api.cgi ui/index.html ui/config ui/dsm-wrapper.js share/clash-verge.sc; do
+          for req in bin/verge-dsm-daemon bin/verge-mihomo ui/api.cgi ui/index.html ui/config ui/dsm-wrapper.js ui/dsm-boot-guard.js share/clash-verge.sc; do
             if ! echo "${INNER_ENTRIES}" | grep -qx "${req}"; then
               echo "::error::Missing required entry '${req}' in package.tgz"
               exit 1

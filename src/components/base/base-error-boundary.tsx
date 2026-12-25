@@ -1,11 +1,17 @@
-import { ReactNode } from 'react'
+import { ReactNode, useEffect } from 'react'
 import { ErrorBoundary, FallbackProps } from 'react-error-boundary'
 import { useTranslation } from 'react-i18next'
+
+import { hideInitialOverlay } from '@/pages/_layout/utils'
 
 function ErrorFallback({ error }: FallbackProps) {
   const { t } = useTranslation()
   const errorMessage = error instanceof Error ? error.message : String(error)
   const errorStack = error instanceof Error ? error.stack : undefined
+
+  useEffect(() => {
+    hideInitialOverlay()
+  }, [])
 
   return (
     <div role="alert" style={{ padding: 16 }}>
